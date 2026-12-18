@@ -182,6 +182,8 @@ def main():
             if dom[i] & (dom[i] - 1):
                 dom[i] &= ((1 << (n - hi[i])) - 1) & ~((1 << lo[i]) - 1)
         peers, units = layout(n)
+        lt = [tuple(x) for x in lt]
+        gt = [tuple(x) for x in gt]
         solved = solve(dom, peers, units, lt, gt, n, seed)
         for r in range(n):
             out.append(" ".join(
