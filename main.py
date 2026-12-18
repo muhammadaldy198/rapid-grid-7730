@@ -1,82 +1,114 @@
-"""Fast Futoshiki solver for batches of grids up to 8 by 8.
+"""Fast Futoshiki solver: queue propagation plus hidden singles.
 
-Domains are bitmasks. Propagation carries inequality
-bounds through empty cells and removes fixed values
-from rows and columns, then search branches on the
-cell with the fewest remaining values.
-Every puzzle has exactly one solution, so the first
-complete assignment propagation reaches is the answer.
+Domains are bitmasks of values 1..N. A work queue revisits only
+peers and inequality neighbours of cells whose domain shrank:
+singletons evict their value from row/column peers, and for
+a < b the small side trims below max(b) while the large side
+trims above min(a), carrying bounds through empty cells.
+At each fixpoint, hidden singles (a value with one home left
+in a row or column) are assigned and propagation resumes.
+Longest inequality chains seed the domains, search branches
+MRV seeding the queue with just the branched cell, and every
+puzzle has exactly one solution.
 """
 
 import os
-import sys
 
-sys.setrecursionlimit(10000)
-
-
-def propagate(dom, n, less):
-    """Prune domains in place; return False on contradiction."""
-    changed = True
-    while changed:
-        changed = False
-        # Fixed values leave their row and column.
-        for r in range(n):
-            fixed = 0
-            for c in range(n):
-                d = dom[r * n + c]
-                if d and not d & (d - 1):
-                    if fixed & d:
-                        return False
-                    fixed |= d
-            for c in range(n):
-                i = r * n + c
-                if dom[i] & (dom[i] - 1):
-                    new = dom[i] & ~fixed
-                    if not new:
-                        return False
-                    if new != dom[i]:
-                        dom[i] = new
-                        changed = True
-        for c in range(n):
-            fixed = 0
-            for r in range(n):
-                d = dom[r * n + c]
-                if d and not d & (d - 1):
-                    if fixed & d:
-                        return False
-                    fixed |= d
-            for r in range(n):
-                i = r * n + c
-                if dom[i] & (dom[i] - 1):
-                    new = dom[i] & ~fixed
-                    if not new:
-                        return False
-                    if new != dom[i]:
-                        dom[i] = new
-                        changed = True
-        # a < b bounds both domains, filled or not.
-        for a, b in less:
-            da, db = dom[a], dom[b]
-            max_b = db.bit_length() - 1
-            min_a = (da & -da).bit_length() - 1
-            new_a = da & ((1 << max_b) - 1)
-            new_b = db & ~((1 << (min_a + 1)) - 1)
-            if not new_a or not new_b:
-                return False
-            if new_a != da:
-                dom[a] = new_a
-                changed = True
-            if new_b != db:
-                dom[b] = new_b
-                changed = True
-    return True
+STR = ("", "1", "2", "3", "4", "5", "6", "7", "8")
+PEERS = {}
+UNITS = {}
 
 
-def solve(dom, n, less):
-    """Return solved domains, or None if inconsistent."""
-    if not propagate(dom, n, less):
-        return None
-    # Branch on the smallest domain larger than one.
+def layout(n):
+    """Cached peers and row/column units for grid size n."""
+    if n not in PEERS:
+        PEERS[n] = [
+            [r * n + cc for cc in range(n) if cc != c]
+            + [rr * n + c for rr in range(n) if rr != r]
+            for r in range(n) for c in range(n)
+        ]
+        UNITS[n] = (
+            [[r * n + c for c in range(n)] for r in range(n)]
+            + [[r * n + c for r in range(n)] for c in range(n)]
+        )
+    return PEERS[n], UNITS[n]
+
+
+def solve(dom, peers, units, lt, gt, n, seed):
+    """Propagate from seed cells, branch MRV; return dom or None."""
+    queue = list(seed)
+    inqueue = bytearray(n * n)
+    for i in queue:
+        inqueue[i] = 1
+    head = 0
+    while True:
+        while head < len(queue):
+            i = queue[head]
+            head += 1
+            inqueue[i] = 0
+            d = dom[i]
+            if not d:
+                return None
+            if not d & (d - 1):
+                nd = ~d
+                for p in peers[i]:
+                    dp = dom[p]
+                    if dp & d:
+                        dp &= nd
+                        if not dp:
+                            return None
+                        dom[p] = dp
+                        if not inqueue[p]:
+                            inqueue[p] = 1
+                            queue.append(p)
+            low_i = (d & -d).bit_length()
+            for b in lt[i]:
+                db = dom[b]
+                keep = ~((1 << low_i) - 1)
+                if db & ~keep:
+                    db &= keep
+                    if not db:
+                        return None
+                    dom[b] = db
+                    if not inqueue[b]:
+                        inqueue[b] = 1
+                        queue.append(b)
+            high_i = d.bit_length() - 1
+            for a in gt[i]:
+                da = dom[a]
+                keep = (1 << high_i) - 1
+                if da & ~keep:
+                    da &= keep
+                    if not da:
+                        return None
+                    dom[a] = da
+                    if not inqueue[a]:
+                        inqueue[a] = 1
+                        queue.append(a)
+        # Hidden singles: value with a single home in a unit.
+        moved = False
+        for unit in units:
+            once = 0
+            twice = 0
+            for i in unit:
+                d = dom[i]
+                twice |= once & d
+                once |= d
+            hidden = once & ~twice
+            if hidden:
+                for i in unit:
+                    d = dom[i]
+                    hit = d & hidden
+                    if hit and d & (d - 1):
+                        if hit & (hit - 1):
+                            return None
+                        dom[i] = hit
+                        moved = True
+                        if not inqueue[i]:
+                            inqueue[i] = 1
+                            queue.append(i)
+        if not moved:
+            break
     best = -1
     best_size = n + 1
     for i, d in enumerate(dom):
@@ -93,7 +125,7 @@ def solve(dom, n, less):
         d ^= bit
         trial = dom[:]
         trial[best] = bit
-        result = solve(trial, n, less)
+        result = solve(trial, peers, units, lt, gt, n, (best,))
         if result is not None:
             return result
     return None
@@ -109,21 +141,51 @@ def main():
     for _ in range(nums[0]):
         n, k = nums[pos], nums[pos + 1]
         pos += 2
+        cells = n * n
         full = (1 << n) - 1
-        dom = []
-        for _ in range(n * n):
+        dom = [0] * cells
+        seed = []
+        for i in range(cells):
             v = nums[pos]
             pos += 1
-            dom.append(1 << (v - 1) if v else full)
-        less = []
+            if v:
+                dom[i] = 1 << (v - 1)
+                seed.append(i)
+            else:
+                dom[i] = full
+        lt = [[] for _ in range(cells)]
+        gt = [[] for _ in range(cells)]
+        edges = []
         for _ in range(k):
             r1, c1, r2, c2 = nums[pos:pos + 4]
             pos += 4
-            less.append((r1 * n + c1, r2 * n + c2))
-        solved = solve(dom, n, less)
+            a, b = r1 * n + c1, r2 * n + c2
+            lt[a].append(b)
+            gt[b].append(a)
+            edges.append((a, b))
+            seed.append(a)
+            seed.append(b)
+        lo = [0] * cells
+        hi = [0] * cells
+        for _ in range(n):
+            moved = False
+            for a, b in edges:
+                if lo[b] < lo[a] + 1:
+                    lo[b] = lo[a] + 1
+                    moved = True
+                if hi[a] < hi[b] + 1:
+                    hi[a] = hi[b] + 1
+                    moved = True
+            if not moved:
+                break
+        for i in range(cells):
+            if dom[i] & (dom[i] - 1):
+                dom[i] &= ((1 << (n - hi[i])) - 1) & ~((1 << lo[i]) - 1)
+        peers, units = layout(n)
+        solved = solve(dom, peers, units, lt, gt, n, seed)
         for r in range(n):
             out.append(" ".join(
-                str(solved[r * n + c].bit_length()) for c in range(n)
+                STR[solved[r * n + c].bit_length()] for c in range(n)
             ))
     os.makedirs("/output", exist_ok=True)
     with open("/output/" + name[:-3] + ".out", "w") as handle:
@@ -132,3 +194,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    os._exit(0)
